@@ -3787,7 +3787,7 @@ take 207 bytes; the remaining two stages are in place.
 | 5 ambience `0x445ABD..0x445AEC` | in place (the two origin guards) | `x0 = max(x0, 0)`, `w = min(w, W − x0)`; the z guard keeps its stock meaning, returning 0 through the function's own path `0x445BEA` (the inline epilogue the stock z guard used is gone, 3 NOPs) | 48 |
 | 6 spot order `0x40968C` | 49-byte stub at body +158, called from the two 16-bit stores `0x40969F` (14 → 5 + 9 NOP) | `x = clamp(x, 0, map_w·256 − 1)` (map from `[cl+0xC]+0x46F4C`: the builder's eax is the **client object**, its game-state pointer sits at `+0xC`, exactly as the pick `0x409850` reads it), `esi = x` (the click marker's copy), then the displaced stores; ecx (cl copy) saved | 49 |
 
-Rows are never off the map for the shipped maps (the tallest view, 44 rows at 5120×1440, is
+Off-map columns are drawn black since §10.80 (stage 7). Rows are never off the map for the shipped maps (the tallest view, 44 rows at 5120×1440, is
 shorter than the smallest map, 56 rows), so stages 2, 4 and 6 handle the column direction only;
 stages 1 and 3 handle both. **Verified in the rig (22 Sep 2026, `dc16uw.exe` = full 3840×1080
 chain + `widemap`):** the bounds read back from the running game were `min_x = max_x = 12288`
@@ -7200,3 +7200,38 @@ presenter (same frame-callback wait expected in FIFO mode); `DDFLIP_NOVSYNC` in 
 vsync); the compositor side (mutter's unredirect of new full-screen windows, the "Disable unredirect fullscreen
 windows" extension as the test); the X11 driver under XWayland.
 
+### 10.80 The margin beside a narrow map drawn black, not as the edge column repeated (fix `widemap` stage 7, Dec 2026)
+
+**Report:** with the view wider than the map (Council Wars' first Dark Colony mission, 96x84 tiles, in a 3440x1440
+build: 103 tiles across), the black margins that §10.32 option C promised are not black: stage 2 clamps every off-map
+column to the edge, so the margin shows the map's first or last column repeated, a horizontal streak of the same
+plants and rocks as wide as the margin (3 tiles left, 4 right in that case). Option C's "or, with one more test, draw
+black" is this section.
+
+**Why light and not the tile.** The tile drawer `0x0045011C` blits each tile through the per-pixel lightplane
+(`view+0x1C`, one byte per pixel, §10.6); a zero byte is unlit, which is how unexplored ground is black. The pointer to
+the tile's square of the plane comes from `lightplane_at 0x004538C0` (`eax` view, `dx` x, `bx` y; `[view+0x1C] + x +
+y * [0x0049931C]`), called once per tile at drawer +0xCA (`0x004501E6`, Council Wars `0x00450246`) and stored in
+`0x0049930C` (CW `0x00499334`) for the blitter. Zeroing that square for an off-map tile, after `draw_terrain` filled the
+plane and before the blit, draws the tile black and leaves every on-map tile, its light and the map's edge as they were.
+Doing it in the light grid of `draw_terrain` instead cannot give a sharp edge: a tile's corners average four cells, so
+the first off-map tile would still be half lit.
+
+**Stage 7 (in `tools/patch_widemap.py`, both exes, the same bytes):**
+
+| edit | where | what | bytes |
+|---|---|---|---|
+| margin block | `draw_terrain` `0x004539DD..0x00453A3A` (CW `0x00453A3D`), the computation of the four edge flags | `jmp` over the block (`EB 5C`, to the live `mov esi,20h`) + a 54-byte stub + `int3` padding. The flags' one reader, the 50-byte application at `0x00453A80`, is stage 3's clamp since 22 Sep 2026, so the block is dead (its last store, `[ebp+46h]` at `0x00453A45`, sits after it and stays) | 94 |
+| light call | tile drawer +0xCA | `call lightplane_at` -> `call` the stub | 5 |
+
+The stub calls `lightplane_at` as before and returns its pointer; when stage 2's clamped column offset `[ebp-44h]`
+differs from the real one `4*edi`, the column is off the map, and it zeroes `[ebp-18h]` (the tile's size in pixels)
+rows of that many bytes, one `lightplane_at` call per row so the plane's stride needs no absolute operand. No `.reloc`
+entry, nothing moves; the stub preserves `ecx` (the zoom shift the drawer reuses), `edi`, `esi` and `ebx`.
+`widemap` is now 14 code edits + 14 `.reloc` edits per exe. Rows stay as they are, as in stages 2, 4 and 6.
+
+**Verified** (Dec 2026): `plan` on both untouched originals and `apply` -> `verify` -> `apply` ("already patched") on
+`nocd` + `camera` + `widemap`; the result differs from the 22 Sep `widemap` in those two edits only. In game, under
+Wine 10.0 with cnc-ddraw at 3440x1440 (an exe of patcher 1.1, 37542ea, with the same bytes applied): Dark Colony mission 1
+with the fog switched off for the test, before and after, black margins on both sides with a sharp map edge, scrolled
+from the start to the top of the map; no `error.log` line. Not run on Windows, nor in the Classic exe.
