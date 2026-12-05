@@ -564,11 +564,11 @@ def blocks_widemap(g):
     t = plan(g, 'widemap'); out = []
     for m in re.finditer(r'^\s+(.+?)\s+VA 0x[0-9a-f]+ file 0x([0-9a-f]+) (\d+) bytes: ((?:[0-9a-f]{2} )*[0-9a-f]{2}) -> ((?:[0-9a-f]{2} )*[0-9a-f]{2});(.*)$', t, re.M):
         old = bytes.fromhex(m.group(4).replace(' ', '')); new = bytes.fromhex(m.group(5).replace(' ', ''))
-        assert len(old) == len(new) == int(m.group(3)) and len(old) in (207, 5, 3, 6, 7, 12, 50, 48, 14), (g, len(old))
+        assert len(old) == len(new) == int(m.group(3)) and len(old) in (207, 5, 3, 6, 7, 12, 50, 48, 14, 94), (g, len(old))
         out.append((int(m.group(2), 16), len(old), m.group(1).strip() + ':' + m.group(6).rstrip(), old, new))
-    assert len(out) == 12, (g, len(out))                                  # body, bounds call, 6 drawer edits, lightmap, clip call, ambience, spot order
+    assert len(out) == 14, (g, len(out))                                  # body, bounds call, 6 drawer edits, lightmap, clip call, ambience, spot order, margin block, its call
     out += reloc_lines(t, '.reloc table: ')
-    assert len(out) == 26, (g, len(out))                                  # + the 14 re-pointed entries of the dead body
+    assert len(out) == 28, (g, len(out))                                  # + the 14 re-pointed entries of the dead body
     return out
 
 def blocks_music(g):
@@ -908,15 +908,17 @@ row, past the tile block into memory whose contents it takes for tile numbers - 
 blitter as soon as the camera reaches those rows; the lighting pass reads before and after each row;
 the visibility scan tests tiles of the wrong row; the ambient sounds fall silent (their picker gives
 up when the visible rectangle starts left of the map); a click on the black margin sends units to
-the far side of the map (the position wraps in a 16-bit field).  The fix, in six parts written into
+the far side of the map (the position wraps in a 16-bit field).  The fix, in seven parts written into
 the dead body of the CD-probe routine (unused since the "No CD" fix, which is therefore required,
 as is the "Camera clamped" fix whose stub the first part chains into): (1) when the limits
 contradict each other, both become the map centre, so the map sits centred in the view and cannot
-scroll sideways; (2) the terrain drawer clamps every column to the map, so the margin repeats the
-edge tiles instead of reading beyond them; (3) the lighting pass clamps rows and columns the same
+scroll sideways; (2) the terrain drawer clamps every column to the map, so it reads the edge tiles
+instead of reading beyond them; (3) the lighting pass clamps rows and columns the same
 way (in place of its four edge cases); (4) the visibility rectangle is cut to the map; (5) the
 ambient-sound picker clamps its rectangle instead of giving up; (6) a spot order's x is clamped to
-the map.  The 14 relocation entries of the dead routine are re-pointed to the new absolute operands
+the map; (7) the margin is drawn unlit, black as unexplored ground, rather than as the edge
+column repeated: the drawer's light lookup goes through a stub, in the lighting pass's edge-flag
+code that (3) leaves dead, which zeroes an off-map tile's light.  The 14 relocation entries of the dead routine are re-pointed to the new absolute operands
 or neutralised.  Rows are never affected with the shipped maps (the tallest view, 44 rows at
 5120x1440, is shorter than the smallest map, 56 rows), so only the column direction is handled.
 Without a wide screen the fix changes nothing visible: every map is wider than 28 or 36 tiles.'''),

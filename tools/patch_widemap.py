@@ -16,7 +16,7 @@ scan's rect (`clip_view_to_map 0x00435E24`) is never intersected with the map; t
 the black margin stores an off-map world x as a 16-bit word in the spot order (tile 251 after the
 wrap).  10.32 has the full table.
 
-Six stages, code in the dead body of `cd_probe` (`0x00405EAD..0x00405F87` Classic, `0x00405E8D` CW:
+Seven stages, code in the dead body of `cd_probe` (`0x00405EAD..0x00405F87` Classic, `0x00405E8D` CW:
 the entry byte is `ret` since fix `nocd`, the 219 bytes behind it are never executed again; its 14
 HIGHLOW `.reloc` entries are re-pointed to the new absolute operands, the spare ones become
 type 0) or in place where the stock bytes leave room:
@@ -49,10 +49,18 @@ type 0) or in place where the stock bytes leave room:
    `0x00409850` reads the map the same way, `mov eax,[eax+0Ch]; mov esi,[eax+46F4Ch]`); the first
    form of this stub (published 22 Sep 2026 for a few hours) read `[cl+0x46F4C]` as if eax were
    the game state and crashed with an access violation on the first battlefield click.
+7. Black margin (a 54-byte stub in draw_terrain's dead edge-flag computation + 1 call edit).  With
+   stage 2 alone the margin shows the map's edge column repeated across it, a streak as wide as
+   the margin.  Stage 3 left the 94 bytes `0x004539DD..0x00453A3A` that computed the four edge
+   flags dead (their one reader is gone); they become `jmp` over the rest + the stub.  The drawer's
+   per-tile `call lightplane_at 0x004538C0` (drawer +0xCA) goes through the stub, which calls it
+   and, for a column off the map (stage 2's clamped offset `[ebp-44h]` differs from `4*edi`),
+   zeroes that tile's square of the lightplane: the blitter then draws the tile unlit, black, as
+   it draws unexplored ground.  On-map tiles keep their light, so the map's edge stays sharp.
 
 Rows are never off the map for the shipped maps (the tallest view, 44 rows at 5120x1440, is
-shorter than the smallest map, 56 rows), so the row direction is left as it is in stages 2, 4 and
-6 - the body has 219 bytes and the four blocks take 207.
+shorter than the smallest map, 56 rows), so the row direction is left as it is in stages 2, 4, 6
+and 7 - the body has 219 bytes and the four blocks take 207.
 
 Requires `nocd` (the body must be dead) and `camera` (the call the bounds block chains into).
 Council Wars offsets are found by pattern (code +0x60, cd_probe -0x20, the `.bss` operands read
@@ -139,6 +147,48 @@ DRAWER_EDITS = [
     (0x197, b'\x8D\x14\xBD\x00\x00\x00\x00', b'\x8B\x55\xBC\x90\x90\x90\x90',
      'tile drawer: `lea edx,[edi*4]` (fg tile word) -> `mov edx,[ebp-44h]`'),
 ]
+
+
+# stage 7: the drawer's `mov eax,esi ; call lightplane_at` (drawer +0xC8), and draw_terrain's edge-flag
+# computation 0x004539DD..0x00453A3A (both games alike), dead once stage 3 replaced the block that read the flags
+LIGHT_CALL_REL = 0xCA
+EDGE_FLAGS_STOCK = bytes.fromhex(
+    '85f67507b801000000eb0231c08b555e8b7d6a8945368b431401fa3b90b4a409007507b801000000eb0231c08b7562'
+    '89454285f67507b801000000eb0231c08b55628b7d6e89453e8b431401fa3b90b0a409007507b801000000eb0231c0')
+EDGE_FLAGS_NEXT = b'\xBE\x20\x00\x00\x00'          # mov esi,20h: the live code right after the block
+MARGIN_HEAD = b'\xEB\x5C\x52\xE8'                  # the patched block: jmp over it ; push edx ; call lightplane_at
+
+
+def margin_block(block_va, light_va):
+    """jmp over the dead block, then the stub the drawer calls instead of lightplane_at: the light pointer
+    as before, and for a column off the map (stage 2's [ebp-44h] != 4*edi) the tile's square zeroed."""
+    stub_va = block_va + 2
+    b = bytearray(b'\xEB' + bytes((len(EDGE_FLAGS_STOCK) - 2,)))   # jmp past the block (to mov esi,20h)
+    b += b'\x52'                                      # push edx                  x
+    b += b'\xE8' + rel32(block_va + len(b), light_va)  # call lightplane_at       eax = view, edx = x, ebx = y -> eax = plane pointer
+    b += b'\x5A'                                      # pop  edx
+    b += b'\x50'                                      # push eax                  the result, returned as it is
+    b += b'\x8D\x04\xBD\x00\x00\x00\x00'              # lea  eax,[edi*4]          the real column's offset
+    b += b'\x3B\x45\xBC'                              # cmp  eax,[ebp-44h]        stage 2's clamped one: equal on the map
+    b += b'\x74\x20'                                  # je   done
+    b += b'\x51\x57\x53'                              # push ecx ; push edi ; push ebx
+    b += b'\x8B\x4D\xE8'                              # mov  ecx,[ebp-18h]        the tile's size in pixels
+    row = len(b)
+    b += b'\x51\x52'                                  # row: push ecx ; push edx
+    b += b'\x89\xF0'                                  # mov  eax,esi              view
+    b += b'\xE8' + rel32(block_va + len(b), light_va)  # call lightplane_at       this row of the tile
+    b += b'\x89\xC7'                                  # mov  edi,eax
+    b += b'\x8B\x4D\xE8'                              # mov  ecx,[ebp-18h]
+    b += b'\x31\xC0'                                  # xor  eax,eax
+    b += b'\xF3\xAA'                                  # rep  stosb                unlit
+    b += b'\x5A\x59'                                  # pop  edx ; pop ecx
+    b += b'\x43'                                      # inc  ebx                  y + 1
+    b += b'\xE2' + struct.pack('<b', row - (len(b) + 2))  # loop row
+    b += b'\x5B\x5F\x59'                              # pop  ebx ; pop edi ; pop ecx
+    b += b'\x58'                                      # done: pop eax
+    b += b'\xC3'                                      # ret
+    assert len(b) == 56 and b[2:4] == MARGIN_HEAD[2:] and stub_va == block_va + 2
+    return bytes(b + b'\xCC' * (len(EDGE_FLAGS_STOCK) - len(b)))
 
 
 def sections(data):
@@ -421,6 +471,26 @@ def analyse(data):
     stores_va = va_of(order_off + ORDER_STORES_OFF)
     edits.append((stores_va, order_off + ORDER_STORES_OFF, ORDER_STORES, b'\xE8' + rel32(stores_va, order_va) + b'\x90' * 9,
                   'spot order: the two 16-bit stores of the world point -> call order stub (clamps x to [0, map_w*256-1], updates esi, then stores)'))
+
+    # --- 7. the black margin
+    light_off = drawer_off + LIGHT_CALL_REL
+    light_call_va = va_of(light_off)
+    if data[light_off - 2:light_off + 1] != b'\x89\xF0\xE8':
+        raise SystemExit('the tile drawer has no `mov eax,esi; call lightplane_at` at +0x%X' % LIGHT_CALL_REL)
+    light_target = light_call_va + 5 + struct.unpack_from('<i', data, light_off + 1)[0]
+    if state == 'stock':
+        flags_off = unique(data, EDGE_FLAGS_STOCK + EDGE_FLAGS_NEXT, 'draw_terrain edge-flag computation 0x004539DD')
+        light_va = light_target
+    else:
+        flags_off = unique(data, MARGIN_HEAD, 'black-margin block in draw_terrain 0x004539DD')
+        light_va = va_of(flags_off) + 8 + struct.unpack_from('<i', data, flags_off + 4)[0]
+        if light_target != va_of(flags_off) + 2:
+            raise SystemExit('the tile drawer calls %#x, expected the black-margin stub %#x' % (light_target, va_of(flags_off) + 2))
+    flags_va = va_of(flags_off)
+    edits.append((flags_va, flags_off, EDGE_FLAGS_STOCK, margin_block(flags_va, light_va),
+                  'draw_terrain: the dead edge-flag computation -> jmp over it + black-margin stub (lightplane_at 0x%08X, then an off-map column\'s tile square of the lightplane zeroed)' % light_va))
+    edits.append((light_call_va, light_off, b'\xE8' + rel32(light_call_va, light_va), b'\xE8' + rel32(light_call_va, flags_va + 2),
+                  'tile drawer: call lightplane_at -> call black-margin stub'))
 
     new_body = block + col + vis + order_stub()
     assert len(new_body) == 207 <= BODY_LEN
